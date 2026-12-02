@@ -127,7 +127,14 @@ Options include:
   // dht-rpc will hint when a node is down if a request times out. Setting to false disables sending hints
   sendDownHints: true,
   // How many down hints can be sent per tick. -1 is unlimited
-  downHintsRateLimit: 50
+  downHintsRateLimit: 50,
+  // Optionally pass an async cache used to seed queries with the closest nodes of a previous query for the same target
+  // Entries are not checked for freshness: expire them yourself (e.g. return null once older than some TTL),
+  // otherwise dead cached peers slow queries down until the routing table is used.
+  cache: {
+    async getClosestPeers (target) {}, // return [{ host, port }, ...] or null
+    async setClosestPeers (target, peers) {}
+  }
 }
 ```
 
@@ -356,7 +363,9 @@ Other options include:
   map (reply) {
     // map the reply into what you want returned on the stream
     return { onlyValue: reply.value }
-  }
+  },
+  // set to false to bypass the cache passed to the constructor
+  cache: true
 }
 ```
 

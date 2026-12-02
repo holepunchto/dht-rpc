@@ -82,6 +82,7 @@ class DHT extends EventEmitter {
     this._lastTick = Date.now()
     this._lastHost = null
     this._filterNode = opts.filterNode || opts.addNode || null // opts.addNode is deprecating, use opts.filterNode instead
+    this._cache = opts.cache || null
     this._onrow = (row) => row.on('full', (node) => this._onfullrow(node, row))
     this._nonePersistentSamples = []
     this._bootstrapping = this._bootstrap()
@@ -319,7 +320,7 @@ class DHT extends EventEmitter {
     }
 
     if (this.nodes.latest) {
-      const q = this.findNode(this.nodes.latest.id)
+      const q = this.findNode(this.nodes.latest.id, { cache: false })
 
       let responseCount = 0
       let closestCount = 0
@@ -1022,7 +1023,8 @@ class DHT extends EventEmitter {
 
     const backgroundCon = Math.min(this.concurrency, Math.max(2, (this.concurrency / 8) | 0))
     const q = new Query(this, target, true, FIND_NODE, null, {
-      concurrency: backgroundCon
+      concurrency: backgroundCon,
+      cache: false
     })
 
     q.on('data', () => {

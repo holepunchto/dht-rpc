@@ -1155,6 +1155,78 @@ test('hinted query does not fall back to bootstrap nodes when the table can fill
   t.absent(resolved, 'did not fall back to the bootstrap nodes')
 })
 
+test('closest peers cache', async function (t) {
+  const entries = new Map()
+  const gets = []
+  const cache = {
+    getClosestPeers(target) {
+      gets.push(target)
+      return Promise.resolve(entries.get(b4a.toString(target, 'hex')) || null)
+    },
+    setClosestPeers(target, peers) {
+      entries.set(b4a.toString(target, 'hex'), peers)
+      return Promise.resolve()
+    }
+  }
+
+  const swarm = await makeSwarm(40, t)
+  const [bootstrapper] = swarm
+  const node = createDHT({
+    ephemeral: true,
+    bootstrap: ['localhost:' + bootstrapper.address().port],
+    cache
+  })
+  t.teardown(() => node.destroy())
+  await node.fullyBootstrapped()
+  await backgroundQueriesDone(node)
+
+  t.is(gets.length, 0, 'background queries bypass the cache')
+
+  const target = swarm[20].table.id
+  const key = b4a.toString(target, 'hex')
+
+  const q = node.findNode(target)
+  await q.finished()
+
+  t.is(gets.length, 1, 'read the cache')
+  t.ok(q.closestNodes.length > 0)
+  t.alike(entries.get(key), q.closestNodes, 'cache is written when the query finishes')
+
+  const visited = []
+  const request = node._request
+  node._request = function (to, ...args) {
+    visited.push(to.host + ':' + to.port)
+    return request.call(this, to, ...args)
+  }
+
+  const cached = entries.get(key).slice(0, 3)
+  entries.set(key, cached)
+
+  await node.findNode(target).finished()
+
+  t.is(gets.length, 2)
+  for (const { host, port } of cached) {
+    t.ok(visited.includes(host + ':' + port), 'visited cached node')
+  }
+
+  entries.delete(key)
+  await node.findNode(target, { nodes: cached }).finished()
+  t.is(gets.length, 2, 'explicit nodes skip the cache read')
+  t.ok(entries.has(key), 'but still write')
+
+  entries.delete(key)
+  await node.findNode(target, { cache: false }).finished()
+  t.is(gets.length, 2, 'cache: false skips the read')
+  t.absent(entries.has(key), 'and the write')
+
+  cache.getClosestPeers = () => Promise.reject(new Error('get failed'))
+  cache.setClosestPeers = () => Promise.reject(new Error('set failed'))
+
+  const failing = node.findNode(target)
+  await failing.finished()
+  t.ok(failing.closestNodes.length > 0, 'cache errors do not fail the query')
+})
+
 test('hinted query falls back to bootstrap nodes when the table cannot fill k', async function (t) {
   const swarm = await makeSwarm(4, t)
   const node = swarm[swarm.length - 1]
