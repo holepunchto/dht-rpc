@@ -195,6 +195,12 @@ Emitted when the network interfaces of the computer change.
 
 Emitted when `node.host` or `node.port` were changed.
 
+#### `node.on('query-close', query)`
+
+Emitted when a query closes, whether it finished, failed or was destroyed. This includes the
+queries the node runs itself to bootstrap and refresh its routing table, which have
+`query.background` set. `query.requests` is the number of requests the query sent while iterating.
+
 #### `node.on('close')`
 
 Will be emitted after `node.destroy()` is completed.
