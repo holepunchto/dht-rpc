@@ -201,6 +201,10 @@ Emitted when a query closes, whether it finished, failed or was destroyed. This 
 queries the node runs itself to bootstrap and refresh its routing table, which have
 `query.background` set. `query.requests` is the number of requests the query sent while iterating.
 
+How the query found its first candidates is available as `query.seeded` (the caller passed `nodes`
+or `replies`), `query.cached` (they came from the closest peers cache) and `query.fromTable` (the
+routing table was used, either from the start or because the other two gave too few live nodes).
+
 #### `node.on('close')`
 
 Will be emitted after `node.destroy()` is completed.

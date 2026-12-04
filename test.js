@@ -1228,6 +1228,7 @@ test('closest peers cache', async function (t) {
   await q.finished()
 
   t.is(gets.length, 1, 'read the cache')
+  t.alike(starts(q), { seeded: false, cached: false, fromTable: true }, 'cold query')
   t.ok(q.closestNodes.length > 0)
   t.alike(entries.get(key), q.closestNodes, 'cache is written when the query finishes')
 
@@ -1241,21 +1242,35 @@ test('closest peers cache', async function (t) {
   const cached = entries.get(key).slice(0, 3)
   entries.set(key, cached)
 
-  await node.findNode(target).finished()
+  const warm = node.findNode(target)
+  await warm.finished()
 
   t.is(gets.length, 2)
+  t.alike(
+    starts(warm),
+    { seeded: false, cached: true, fromTable: true },
+    'topped up from the table'
+  )
   for (const { host, port } of cached) {
     t.ok(visited.includes(host + ':' + port), 'visited cached node')
   }
 
   entries.delete(key)
-  await node.findNode(target, { nodes: cached }).finished()
+  const seeded = node.findNode(target, { nodes: cached })
+  await seeded.finished()
   t.is(gets.length, 2, 'explicit nodes skip the cache read')
   t.ok(entries.has(key), 'but still write')
+  t.alike(starts(seeded), { seeded: true, cached: false, fromTable: true }, 'seeded query')
+
+  entries.set(key, q.closestNodes)
+  const full = node.findNode(target)
+  await full.finished()
+  t.is(gets.length, 3)
+  t.alike(starts(full), { seeded: false, cached: true, fromTable: false }, 'cache gave k nodes')
 
   entries.delete(key)
   await node.findNode(target, { cache: false }).finished()
-  t.is(gets.length, 2, 'cache: false skips the read')
+  t.is(gets.length, 3, 'cache: false skips the read')
   t.absent(entries.has(key), 'and the write')
 
   cache.getClosestPeers = () => Promise.reject(new Error('get failed'))
@@ -1924,6 +1939,10 @@ async function makeSwarm(n, t, opts = {}) {
     for (const node of all) await node.destroy()
   })
   return all
+}
+
+function starts(q) {
+  return { seeded: q.seeded, cached: q.cached, fromTable: q.fromTable }
 }
 
 function cmpNodes(a, b) {
