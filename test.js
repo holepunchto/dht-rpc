@@ -99,6 +99,45 @@ test('metrics', async function (t) {
   t.alike(swarm1.stats.commands.ping, { tx: 1, rx: 1 }, 'ping resp')
 })
 
+test('metrics - query requests', async function (t) {
+  const swarm = await makeSwarm(10, t)
+  const node = swarm[9]
+  const { queries } = node.stats
+
+  const closed = []
+  node.on('query-close', (q) => closed.push(q))
+
+  // a self lookup may still be running, so look at what the background queries don't account for
+  const foreground = () => ({
+    total: queries.total - queries.background.total,
+    requests: queries.requests - queries.background.requests
+  })
+
+  t.alike(foreground(), { total: 0, requests: 0 }, 'bootstrapping only ran background queries')
+  t.ok(queries.background.requests > 0, 'bootstrapping sent requests')
+
+  const q = node.findNode(swarm[0].table.id)
+  await q.finished()
+
+  t.ok(q.requests >= q.closestReplies.length, 'at least one request per closest reply')
+  t.alike(foreground(), { total: 1, requests: q.requests }, 'query and its requests counted')
+
+  const bg = node._backgroundQuery(node.table.id)
+  await bg.finished()
+
+  t.ok(bg.requests > 0, 'background query sent requests')
+  t.alike(foreground(), { total: 1, requests: q.requests }, 'background query counted apart')
+
+  t.ok(closed.includes(q) && closed.includes(bg), 'query-close emitted for both queries')
+  t.is(q.background, false, 'query is not flagged as background')
+  t.is(bg.background, true, 'background query is flagged')
+
+  const destroyed = node.findNode(swarm[0].table.id)
+  destroyed.destroy()
+  await new Promise((resolve) => destroyed.once('close', resolve))
+  t.is(closed[closed.length - 1], destroyed, 'query-close emitted for a destroyed query')
+})
+
 test('delayed ping', async function (t) {
   const [swarm1, swarm2] = await makeSwarm(2, t)
   let delayed = false
@@ -1189,6 +1228,7 @@ test('closest peers cache', async function (t) {
   await q.finished()
 
   t.is(gets.length, 1, 'read the cache')
+  t.alike(starts(q), { seeded: false, cached: false, fromTable: true }, 'cold query')
   t.ok(q.closestNodes.length > 0)
   t.alike(entries.get(key), q.closestNodes, 'cache is written when the query finishes')
 
@@ -1202,21 +1242,35 @@ test('closest peers cache', async function (t) {
   const cached = entries.get(key).slice(0, 3)
   entries.set(key, cached)
 
-  await node.findNode(target).finished()
+  const warm = node.findNode(target)
+  await warm.finished()
 
   t.is(gets.length, 2)
+  t.alike(
+    starts(warm),
+    { seeded: false, cached: true, fromTable: true },
+    'topped up from the table'
+  )
   for (const { host, port } of cached) {
     t.ok(visited.includes(host + ':' + port), 'visited cached node')
   }
 
   entries.delete(key)
-  await node.findNode(target, { nodes: cached }).finished()
+  const seeded = node.findNode(target, { nodes: cached })
+  await seeded.finished()
   t.is(gets.length, 2, 'explicit nodes skip the cache read')
   t.ok(entries.has(key), 'but still write')
+  t.alike(starts(seeded), { seeded: true, cached: false, fromTable: true }, 'seeded query')
+
+  entries.set(key, q.closestNodes)
+  const full = node.findNode(target)
+  await full.finished()
+  t.is(gets.length, 3)
+  t.alike(starts(full), { seeded: false, cached: true, fromTable: false }, 'cache gave k nodes')
 
   entries.delete(key)
   await node.findNode(target, { cache: false }).finished()
-  t.is(gets.length, 2, 'cache: false skips the read')
+  t.is(gets.length, 3, 'cache: false skips the read')
   t.absent(entries.has(key), 'and the write')
 
   cache.getClosestPeers = () => Promise.reject(new Error('get failed'))
@@ -1885,6 +1939,10 @@ async function makeSwarm(n, t, opts = {}) {
     for (const node of all) await node.destroy()
   })
   return all
+}
+
+function starts(q) {
+  return { seeded: q.seeded, cached: q.cached, fromTable: q.fromTable }
 }
 
 function cmpNodes(a, b) {

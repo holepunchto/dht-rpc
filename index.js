@@ -57,7 +57,12 @@ class DHT extends EventEmitter {
     this.online = true
     this.degraded = false
     this.stats = {
-      queries: { active: 0, total: 0 },
+      queries: {
+        active: 0,
+        total: 0,
+        requests: 0, // sent while iterating, so no commits, down hints or retransmissions
+        background: { total: 0, requests: 0 } // the share of the above from bootstrap and refresh
+      },
       requests: this.io.stats.requests,
       commands: {
         ping: this.io.stats.commands[PING],
@@ -1024,7 +1029,8 @@ class DHT extends EventEmitter {
     const backgroundCon = Math.min(this.concurrency, Math.max(2, (this.concurrency / 8) | 0))
     const q = new Query(this, target, true, FIND_NODE, null, {
       concurrency: backgroundCon,
-      cache: false
+      cache: false,
+      background: true
     })
 
     q.on('data', () => {
