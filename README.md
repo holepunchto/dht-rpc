@@ -375,7 +375,12 @@ Other options include:
     return { onlyValue: reply.value }
   },
   // set to false to bypass the cache passed to the constructor
-  cache: true
+  cache: true,
+  // Experimental. End the query once this many of the nodes closest to the target replied, and
+  // commit only to those. 1 to k (20), default k; other values are ignored. Below k, committed
+  // values are stored on fewer nodes and lookups ask fewer nodes, so values can be harder or
+  // impossible to find. closestNodes and the cache hold only those nodes.
+  closest: 20
 }
 ```
 
