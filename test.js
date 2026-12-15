@@ -678,6 +678,42 @@ test('set bind', async function (t) {
   await b.destroy()
 })
 
+test('a node that is not firewalled binds one socket', async function (t) {
+  const port = await freePort()
+  const a = createDHT({ port, ephemeral: false, firewalled: false })
+  await a.fullyBootstrapped()
+
+  t.is(a.io.clientSocket, a.io.serverSocket, 'sends from the server socket')
+  t.is(a.address().port, port)
+
+  await a.suspend()
+  await a.resume()
+  t.is(a.io.clientSocket, a.io.serverSocket, 'also after resume')
+
+  // Replies still arrive, and each packet is handled one time
+  const b = createDHT({ bootstrap: ['localhost:' + port] })
+  await b.fullyBootstrapped()
+  const before = a.io.stats.commands[0].rx
+  await b.ping({ host: '127.0.0.1', port })
+  t.is(a.io.stats.commands[0].rx, before, 'a sent no ping')
+  const res = await a.ping({ host: '127.0.0.1', port: b.address().port })
+  t.ok(res, 'a gets the reply')
+  t.is(a.io.stats.commands[0].rx, before + 1, 'the reply is handled one time')
+
+  await b.destroy()
+  await a.destroy()
+})
+
+test('a firewalled node binds two sockets', async function (t) {
+  const a = createDHT()
+  await a.io.bind()
+
+  t.not(a.io.clientSocket, a.io.serverSocket)
+  t.not(a.io.clientSocket.address().port, a.io.serverSocket.address().port)
+
+  await a.destroy()
+})
+
 test('passing in a port gets translated into a 5-port range', async function (t) {
   const port = await freePort()
   const a = createDHT({ port, firewalled: false })
