@@ -1384,6 +1384,18 @@ test('closest seeded with enough nodes skips the routing table', async function 
   t.alike(hexIds(committed), hexIds(seeds), 'committed to the seeds')
 })
 
+test('closest seeded with fewer nodes tops up from the routing table', async function (t) {
+  const swarm = await makeSwarm(40, t)
+  const node = swarm[swarm.length - 1]
+  const target = swarm[0].table.id
+
+  const nodes = node.table.closest(target, 3)
+  const q = node.findNode(target, { nodes, closest: 5 })
+  await q.finished()
+
+  t.ok(q.fromTable, 'topped up from the routing table')
+})
+
 test('closest replaces a silent seed without waiting for it to time out', async function (t) {
   const STORE = 1
   const swarm = await makeSwarm(40, t)
