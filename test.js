@@ -1489,6 +1489,24 @@ test('closest larger than the network completes', async function (t) {
   t.alike(hexIds(q.closestNodes), hexIds(closestNodes(target, others, 5)), 'resolved every node')
 })
 
+test('onlyClosestNodes does not resolve bootstrap nodes', async function (t) {
+  const swarm = await makeSwarm(10, t)
+  const node = swarm[swarm.length - 1]
+  const target = swarm[0].table.id
+
+  let resolved = false
+  node._resolveBootstrapNodes = async function* () {
+    resolved = true
+  }
+
+  const nodes = node.table.closest(target, 5)
+  const q = node.findNode(target, { nodes, onlyClosestNodes: true })
+  await q.finished()
+
+  t.is(q.closestNodes.length, 5)
+  t.absent(resolved, 'did not resolve the bootstrap nodes')
+})
+
 test('bootstrap with reachable suggested-IP and skip DNS', async function (t) {
   const ip = '127.0.0.1'
   const domain = 'invalid'
