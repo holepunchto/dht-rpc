@@ -379,7 +379,9 @@ Other options include:
   // Experimental. End the query once this many of the nodes closest to the target replied, and
   // commit only to those. 1 to k (20), default k; other values are ignored. Below k, committed
   // values are stored on fewer nodes and lookups ask fewer nodes, so values can be harder or
-  // impossible to find. closestNodes and the cache hold only those nodes.
+  // impossible to find. closestNodes and the cache hold only those nodes, so a later query
+  // without closest for the same target starts from them. A put with closest only updates
+  // those nodes, the others keep older values until they expire.
   closest: 20
 }
 ```
