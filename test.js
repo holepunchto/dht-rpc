@@ -678,6 +678,25 @@ test('set bind', async function (t) {
   await b.destroy()
 })
 
+test('destroy after the bind fails on a taken port', async function (t) {
+  t.plan(3)
+
+  const udx = new UDX()
+  const taken = udx.createSocket()
+  taken.bind(0, '127.0.0.1')
+  t.teardown(() => taken.close())
+
+  const node = createDHT({ port: taken.address().port, anyPort: false })
+
+  node.io.networkInterfaces.once('close', function () {
+    t.pass('network interfaces watcher closed')
+  })
+
+  await t.exception(node.fullyBootstrapped(), { code: 'EADDRINUSE' })
+  await node.destroy()
+  t.pass('destroyed')
+})
+
 test('passing in a port gets translated into a 5-port range', async function (t) {
   const port = await freePort()
   const a = createDHT({ port, firewalled: false })
