@@ -100,6 +100,45 @@ test('metrics', async function (t) {
   t.alike(swarm1.stats.commands.ping, { tx: 1, rx: 1 }, 'ping resp')
 })
 
+test('metrics - query requests', async function (t) {
+  const swarm = await makeSwarm(10, t)
+  const node = swarm[9]
+  const { queries } = node.stats
+
+  const closed = []
+  node.on('query-close', (q) => closed.push(q))
+
+  // a self lookup may still be running, so look at what the background queries don't account for
+  const foreground = () => ({
+    total: queries.total - queries.background.total,
+    requests: queries.requests - queries.background.requests
+  })
+
+  t.alike(foreground(), { total: 0, requests: 0 }, 'bootstrapping only ran background queries')
+  t.ok(queries.background.requests > 0, 'bootstrapping sent requests')
+
+  const q = node.findNode(swarm[0].table.id)
+  await q.finished()
+
+  t.ok(q.requests >= q.closestReplies.length, 'at least one request per closest reply')
+  t.alike(foreground(), { total: 1, requests: q.requests }, 'query and its requests counted')
+
+  const bg = node._backgroundQuery(node.table.id)
+  await bg.finished()
+
+  t.ok(bg.requests > 0, 'background query sent requests')
+  t.alike(foreground(), { total: 1, requests: q.requests }, 'background query counted apart')
+
+  t.ok(closed.includes(q) && closed.includes(bg), 'query-close emitted for both queries')
+  t.is(q.background, false, 'query is not flagged as background')
+  t.is(bg.background, true, 'background query is flagged')
+
+  const destroyed = node.findNode(swarm[0].table.id)
+  destroyed.destroy()
+  await new Promise((resolve) => destroyed.once('close', resolve))
+  t.is(closed[closed.length - 1], destroyed, 'query-close emitted for a destroyed query')
+})
+
 test('delayed ping', async function (t) {
   const [swarm1, swarm2] = await makeSwarm(2, t)
   let delayed = false
@@ -638,6 +677,25 @@ test('set bind', async function (t) {
 
   await a.destroy()
   await b.destroy()
+})
+
+test('destroy after the bind fails on a taken port', async function (t) {
+  t.plan(3)
+
+  const udx = new UDX()
+  const taken = udx.createSocket()
+  taken.bind(0, '127.0.0.1')
+  t.teardown(() => taken.close())
+
+  const node = createDHT({ port: taken.address().port, anyPort: false })
+
+  node.io.networkInterfaces.once('close', function () {
+    t.pass('network interfaces watcher closed')
+  })
+
+  await t.exception(node.fullyBootstrapped(), { code: 'EADDRINUSE' })
+  await node.destroy()
+  t.pass('destroyed')
 })
 
 test('passing in a port gets translated into a 5-port range', async function (t) {
@@ -1190,6 +1248,7 @@ test('closest peers cache', async function (t) {
   await q.finished()
 
   t.is(gets.length, 1, 'read the cache')
+  t.alike(starts(q), { seeded: false, cached: false, fromTable: true }, 'cold query')
   t.ok(q.closestNodes.length > 0)
   t.alike(entries.get(key), q.closestNodes, 'cache is written when the query finishes')
 
@@ -1203,21 +1262,35 @@ test('closest peers cache', async function (t) {
   const cached = entries.get(key).slice(0, 3)
   entries.set(key, cached)
 
-  await node.findNode(target).finished()
+  const warm = node.findNode(target)
+  await warm.finished()
 
   t.is(gets.length, 2)
+  t.alike(
+    starts(warm),
+    { seeded: false, cached: true, fromTable: true },
+    'topped up from the table'
+  )
   for (const { host, port } of cached) {
     t.ok(visited.includes(host + ':' + port), 'visited cached node')
   }
 
   entries.delete(key)
-  await node.findNode(target, { nodes: cached }).finished()
+  const seeded = node.findNode(target, { nodes: cached })
+  await seeded.finished()
   t.is(gets.length, 2, 'explicit nodes skip the cache read')
   t.ok(entries.has(key), 'but still write')
+  t.alike(starts(seeded), { seeded: true, cached: false, fromTable: true }, 'seeded query')
+
+  entries.set(key, q.closestNodes)
+  const full = node.findNode(target)
+  await full.finished()
+  t.is(gets.length, 3)
+  t.alike(starts(full), { seeded: false, cached: true, fromTable: false }, 'cache gave k nodes')
 
   entries.delete(key)
   await node.findNode(target, { cache: false }).finished()
-  t.is(gets.length, 2, 'cache: false skips the read')
+  t.is(gets.length, 3, 'cache: false skips the read')
   t.absent(entries.has(key), 'and the write')
 
   cache.getClosestPeers = () => Promise.reject(new Error('get failed'))
@@ -1497,6 +1570,226 @@ test('hinted query falls back to bootstrap nodes when the table cannot fill k', 
   await node.findNode(target, { nodes }).finished()
 
   t.ok(resolved, 'fell back to the bootstrap nodes')
+})
+
+test('closest commits only to the closest nodes', async function (t) {
+  const STORE = 1
+  const swarm = await makeSwarm(40, t)
+
+  const cached = new Map()
+  const cache = {
+    getClosestPeers() {
+      return Promise.resolve(null)
+    },
+    setClosestPeers(target, peers) {
+      cached.set(b4a.toString(target, 'hex'), peers)
+      return Promise.resolve()
+    }
+  }
+
+  const client = createDHT({
+    ephemeral: true,
+    bootstrap: ['localhost:' + swarm[0].address().port],
+    cache
+  })
+  t.teardown(() => client.destroy())
+  await client.fullyBootstrapped()
+
+  const committed = []
+  for (const node of swarm) {
+    node.on('request', function (req) {
+      if (req.token) committed.push(node)
+      req.reply(null)
+    })
+  }
+
+  const target = swarm[20].table.id
+  const expected = hexIds(closestNodes(target, swarm, 5))
+
+  const q = client.query({ target, command: STORE }, { closest: 5, commit: true })
+  await q.finished()
+
+  t.alike(hexIds(q.closestNodes), expected, 'resolved the 5 closest nodes')
+  t.alike(hexIds(committed), expected, 'committed to them only')
+  t.alike(cached.get(b4a.toString(target, 'hex')), q.closestNodes, 'cached them only')
+})
+
+test('closest seeded with enough nodes skips the routing table', async function (t) {
+  const STORE = 1
+  const swarm = await makeSwarm(40, t)
+  const decoys = await makeSwarm(3, t)
+
+  // the client only knows the decoys, so a request to a decoy comes from its routing table
+  const client = createDHT({
+    ephemeral: true,
+    bootstrap: ['localhost:' + decoys[0].address().port]
+  })
+  t.teardown(() => client.destroy())
+  await client.fullyBootstrapped()
+
+  let walked = 0
+  const committed = []
+  for (const node of swarm) {
+    node.on('request', function (req) {
+      if (req.token) committed.push(node)
+      else walked++
+      req.reply(null)
+    })
+  }
+
+  let decoyRequests = 0
+  for (const node of decoys) {
+    node.on('request', function (req) {
+      decoyRequests++
+      req.reply(null)
+    })
+  }
+
+  const target = swarm[20].table.id
+  const seeds = closestNodes(target, swarm, 5)
+  const nodes = seeds.map((node) => ({ host: '127.0.0.1', port: node.address().port }))
+
+  const q = client.query({ target, command: STORE }, { nodes, closest: 5, commit: true })
+  await q.finished()
+
+  t.is(decoyRequests, 0, 'did not query the routing table or the bootstrap nodes')
+  t.ok(walked < client.table.k, 'visited fewer than k nodes')
+  t.alike(hexIds(committed), hexIds(seeds), 'committed to the seeds')
+})
+
+test('closest seeded with fewer nodes tops up from the routing table', async function (t) {
+  const swarm = await makeSwarm(40, t)
+  const node = swarm[swarm.length - 1]
+  const target = swarm[0].table.id
+
+  const nodes = node.table.closest(target, 3)
+  const q = node.findNode(target, { nodes, closest: 5 })
+  await q.finished()
+
+  t.ok(q.fromTable, 'topped up from the routing table')
+})
+
+test('closest replaces a silent seed without waiting for it to time out', async function (t) {
+  const STORE = 1
+  const swarm = await makeSwarm(40, t)
+
+  const client = createDHT({
+    ephemeral: true,
+    bootstrap: ['localhost:' + swarm[0].address().port]
+  })
+  t.teardown(() => client.destroy())
+  await client.fullyBootstrapped()
+
+  const committed = []
+  for (const node of swarm) {
+    node.on('request', function (req) {
+      if (req.token) committed.push(node)
+      req.reply(null)
+    })
+  }
+
+  // a bound socket that never replies stands in for a seed that left
+  let sends = 0
+  const udx = new UDX()
+  const socket = udx.createSocket()
+  socket.on('message', () => sends++)
+  socket.bind(0, '127.0.0.1')
+  t.teardown(() => socket.close())
+
+  const target = swarm[20].table.id
+  const expected = closestNodes(target, swarm, 5)
+  const nodes = expected
+    .slice(0, 4)
+    .map((node) => ({ host: '127.0.0.1', port: node.address().port }))
+  nodes.push({ host: '127.0.0.1', port: socket.address().port })
+
+  const q = client.query({ target, command: STORE }, { nodes, closest: 5, commit: true })
+  await q.finished()
+
+  t.alike(hexIds(committed), hexIds(expected), 'committed to the 5 closest live nodes')
+  // a request that times out is sent 6 times (5 retries)
+  t.ok(sends < 6, 'did not wait for the silent seed to time out')
+})
+
+test('closest falls back to the routing table when the seeds time out', async function (t) {
+  const STORE = 1
+  const swarm = await makeSwarm(40, t)
+
+  const client = createDHT({
+    ephemeral: true,
+    bootstrap: ['localhost:' + swarm[0].address().port]
+  })
+  t.teardown(() => client.destroy())
+  await client.fullyBootstrapped()
+
+  const committed = []
+  for (const node of swarm) {
+    node.on('request', function (req) {
+      if (req.token) committed.push(node)
+      req.reply(null)
+    })
+  }
+
+  // bound sockets that never reply, so requests time out instead of failing fast
+  const udx = new UDX()
+  const nodes = []
+  for (let i = 0; i < 5; i++) {
+    const socket = udx.createSocket()
+    socket.bind(0, '127.0.0.1')
+    t.teardown(() => socket.close())
+    nodes.push({ host: '127.0.0.1', port: socket.address().port })
+  }
+
+  const target = swarm[20].table.id
+  const q = client.query(
+    { target, command: STORE },
+    { nodes, closest: 5, retries: 0, commit: true }
+  )
+  await q.finished()
+
+  t.alike(hexIds(committed), hexIds(closestNodes(target, swarm, 5)), 'committed to the 5 closest')
+})
+
+test('closest out of range uses k', async function (t) {
+  const swarm = await makeSwarm(40, t)
+  const node = swarm[swarm.length - 1]
+  const target = swarm[0].table.id
+
+  for (const closest of [0, -1, 2.5, '5', 50]) {
+    const q = node.findNode(target, { closest })
+    await q.finished()
+    t.is(q.closestNodes.length, node.table.k, 'closest: ' + JSON.stringify(closest))
+  }
+})
+
+test('closest larger than the network completes', async function (t) {
+  const swarm = await makeSwarm(4, t)
+  const node = swarm[swarm.length - 1]
+  const others = swarm.filter((other) => other !== node)
+  const target = swarm[0].table.id
+
+  const q = node.findNode(target, { closest: 5 })
+  await q.finished()
+
+  t.alike(hexIds(q.closestNodes), hexIds(closestNodes(target, others, 5)), 'resolved every node')
+})
+
+test('onlyClosestNodes does not resolve bootstrap nodes', async function (t) {
+  const swarm = await makeSwarm(10, t)
+  const node = swarm[swarm.length - 1]
+  const target = swarm[0].table.id
+
+  let resolved = false
+  node._resolveBootstrapNodes = async function* () {
+    resolved = true
+  }
+
+  const nodes = node.table.closest(target, 5)
+  const q = node.findNode(target, { nodes, onlyClosestNodes: true })
+  await q.finished()
+
+  t.is(q.closestNodes.length, 5)
+  t.absent(resolved, 'did not resolve the bootstrap nodes')
 })
 
 test('bootstrap with reachable suggested-IP and skip DNS', async function (t) {
@@ -2141,6 +2434,10 @@ async function makeSwarm(n, t, opts = {}) {
   return all
 }
 
+function starts(q) {
+  return { seeded: q.seeded, cached: q.cached, fromTable: q.fromTable }
+}
+
 function cmpNodes(a, b) {
   return a.port - b.port
 }
@@ -2151,6 +2448,10 @@ function closestNodes(target, nodes, k) {
     .filter((node) => node.id !== null)
     .sort((a, b) => cmpDistance(target, a.id, b.id))
     .slice(0, k)
+}
+
+function hexIds(nodes) {
+  return nodes.map((node) => b4a.toString(node.id, 'hex')).sort()
 }
 
 function cmpDistance(target, a, b) {

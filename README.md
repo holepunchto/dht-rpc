@@ -200,6 +200,16 @@ Emitted when the network interfaces of the computer change.
 
 Emitted when `node.host` or `node.port` were changed.
 
+#### `node.on('query-close', query)`
+
+Emitted when a query closes, whether it finished, failed or was destroyed. This includes the
+queries the node runs itself to bootstrap and refresh its routing table, which have
+`query.background` set. `query.requests` is the number of requests the query sent while iterating.
+
+How the query found its first candidates is available as `query.seeded` (the caller passed `nodes`
+or `replies`), `query.cached` (they came from the closest peers cache) and `query.fromTable` (the
+routing table was used, either from the start or because the other two gave too few live nodes).
+
 #### `node.on('close')`
 
 Will be emitted after `node.destroy()` is completed.
@@ -370,7 +380,14 @@ Other options include:
     return { onlyValue: reply.value }
   },
   // set to false to bypass the cache passed to the constructor
-  cache: true
+  cache: true,
+  // Experimental. End the query once this many of the nodes closest to the target replied, and
+  // commit only to those. 1 to k (20), default k; other values are ignored. Below k, committed
+  // values are stored on fewer nodes and lookups ask fewer nodes, so values can be harder or
+  // impossible to find. closestNodes and the cache hold only those nodes, so a later query
+  // without closest for the same target starts from them. A put with closest only updates
+  // those nodes, the others keep older values until they expire.
+  closest: 20
 }
 ```
 
