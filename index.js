@@ -10,6 +10,7 @@ const NetworkHealth = require('./lib/health')
 const IO = require('./lib/io')
 const Query = require('./lib/query')
 const Session = require('./lib/session')
+const ClientTable = require('./lib/client-table')
 const peer = require('./lib/peer')
 const { UNKNOWN_COMMAND, INVALID_TOKEN } = require('./lib/errors')
 const { PING, PING_NAT, FIND_NODE, DOWN_HINT, DELAYED_PING } = require('./lib/commands')
@@ -36,6 +37,7 @@ class DHT extends EventEmitter {
 
     this.bootstrapNodes = opts.bootstrap === false ? [] : (opts.bootstrap || []).map(parseNode)
     this.table = new Table(randomBytes(32))
+    this.clientTable = opts.clientTable ? new ClientTable() : null
     this.nodes = new TOS()
     this.udx = opts.udx || new UDX()
     this.io = new IO(this.table, this.udx, {
@@ -750,10 +752,35 @@ class DHT extends EventEmitter {
   }
 
   _onresponse(res, external) {
+    if (this.clientTable !== null) {
+      const from = res.from
+      // only responses count: they come from the address we sent to, a request's source can be spoofed
+      if (from.id === null) {
+        // no server at this address any more, e.g. it turned ephemeral.
+        this.clientTable.remove(peer.id(from.host, from.port))
+      } else if (
+        (this._filterNode === null || this._filterNode(from)) &&
+        !b4a.equals(from.id, this.table.id) // not ourselves, e.g. in our own bootstrap list
+      ) {
+        this.clientTable.seen(from.id, from.host, from.port)
+      }
+    }
+
     this._addNodeFromNetwork(!external, res.from, res.to)
   }
 
+  // A request went unanswered for a timeout period. If it was only slow, its reply adds it back.
+  _clientTableMiss(req) {
+    // the node is gone only if something else answered after we last sent this,
+    // otherwise it is more likely our own network that is down
+    if (this.clientTable !== null && this.io.stats.requests.responses > req._responsesAtSend) {
+      this.clientTable.remove(req.to.id || peer.id(req.to.host, req.to.port))
+    }
+  }
+
   _ontimeout(req) {
+    this._clientTableMiss(req)
+
     if (!req.to.id) return
     const node = this.table.get(req.to.id)
     if (node) this._removeNode(node)
