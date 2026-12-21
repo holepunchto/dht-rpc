@@ -692,7 +692,7 @@ test('destroy after the bind fails on a taken port', async function (t) {
     t.pass('network interfaces watcher closed')
   })
 
-  await t.exception(node.fullyBootstrapped(), /address already in use/)
+  await t.exception(node.fullyBootstrapped(), { code: 'EADDRINUSE' })
   await node.destroy()
   t.pass('destroyed')
 })
