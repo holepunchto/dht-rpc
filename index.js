@@ -826,7 +826,7 @@ class DHT extends EventEmitter {
 
     if (!this.bootstrapped || this.suspended) return
 
-    if (this.adaptive && this.ephemeral && --this._stableTicks <= 0) {
+    if ((this.adaptive || this._forcePersistent) && this.ephemeral && --this._stableTicks <= 0) {
       if (this._lastHost === this._nat.host) {
         // do not recheck the same network...
         this._stableTicks = MORE_STABLE_TICKS

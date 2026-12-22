@@ -1102,6 +1102,29 @@ test('persistent node periodically looks up its own id', async function (t) {
   )
 })
 
+test('ephemeral: false node turns persistent when it learns its address after bootstrap', async function (t) {
+  const a = createDHT({ bootstrap: [], ephemeral: false, firewalled: false })
+  t.teardown(() => a.destroy())
+  await a.fullyBootstrapped()
+  t.ok(a.ephemeral, 'no peers to learn its address from during bootstrap')
+
+  const bootstrap = ['localhost:' + a.address().port]
+  const b = createDHT({ ephemeral: false, bootstrap })
+  t.teardown(() => b.destroy())
+  await b.fullyBootstrapped()
+  t.is(a.host, '127.0.0.1', 'learned its address from b')
+
+  a._stableTicks = 1
+  a._ontick()
+  await backgroundQueriesDone(a)
+
+  t.absent(a.ephemeral, 'turned persistent')
+  t.ok(
+    b.toArray().some((node) => node.port === a.address().port),
+    'b added it to its routing table'
+  )
+})
+
 test('suspend - random port', async function (t) {
   const a = createDHT({ ephemeral: false, firewalled: false })
   await a.fullyBootstrapped()
