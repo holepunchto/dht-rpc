@@ -180,7 +180,8 @@ Emitted when the node is fully bootstrapped etc.
 Emitted when the node is no longer in ephemeral mode.
 All nodes start in ephemeral mode, as they figure out their NAT settings.
 If you set `ephemeral: false` then this is emitted during the bootstrap phase, assuming
-you are on an open NAT.
+you are on an open NAT. Otherwise the node checks again every hour, and emits this once a
+check passes.
 
 #### `node.on('wake-up')`
 

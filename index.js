@@ -827,8 +827,8 @@ class DHT extends EventEmitter {
     if (!this.bootstrapped || this.suspended) return
 
     if ((this.adaptive || this._forcePersistent) && this.ephemeral && --this._stableTicks <= 0) {
-      if (this._lastHost === this._nat.host) {
-        // do not recheck the same network...
+      if (this.adaptive && this._lastHost === this._nat.host) {
+        // do not recheck the same network, unless we were asked to be persistent
         this._stableTicks = MORE_STABLE_TICKS
       } else {
         this._updateNetworkState() // the promise returned here never fails so just ignore it

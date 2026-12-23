@@ -1125,6 +1125,30 @@ test('ephemeral: false node turns persistent when it learns its address after bo
   )
 })
 
+test('ephemeral: false node retries a failed firewall check on the same network', async function (t) {
+  const [bootstrapper] = await makeSwarm(1, t)
+
+  const bootstrap = ['localhost:' + bootstrapper.address().port]
+  const node = createDHT({ ephemeral: false, bootstrap })
+  t.teardown(() => node.destroy())
+
+  const checkIfFirewalled = node._checkIfFirewalled
+  node._checkIfFirewalled = () => Promise.resolve(true)
+  await node.fullyBootstrapped()
+  node._checkIfFirewalled = checkIfFirewalled
+
+  t.ok(node.ephemeral, 'firewall check failed during bootstrap')
+  t.is(node._lastHost, node.host, 'already checked this network')
+
+  const persistent = new Promise((resolve) => node.once('persistent', resolve))
+  node._stableTicks = 1
+  node._ontick()
+  await persistent
+
+  t.absent(node.ephemeral, 'turned persistent')
+  t.absent(node.firewalled, 'not firewalled')
+})
+
 test('suspend - random port', async function (t) {
   const a = createDHT({ ephemeral: false, firewalled: false })
   await a.fullyBootstrapped()
