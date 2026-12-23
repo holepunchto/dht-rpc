@@ -6,6 +6,7 @@ const sodium = require('sodium-universal')
 const b4a = require('b4a')
 const DHT = require('./')
 const peer = require('./lib/peer.js')
+const ClientTable = require('./lib/client-table.js')
 const { DOWN_HINT } = require('./lib/commands.js')
 
 test('bootstrapper', async function (t) {
@@ -1359,6 +1360,259 @@ test('closest peers cache', async function (t) {
   t.ok(failing.closestNodes.length > 0, 'cache errors do not fail the query')
 })
 
+test('client table - closest is in XOR order', function (t) {
+  const table = new ClientTable()
+  const nodes = new Map()
+
+  for (let i = 0; i < 5000; i++) {
+    const node = randomNode()
+    table.seen(node.id, node.host, node.port, i)
+    nodes.set(addr(node), node)
+  }
+
+  t.is(table.size, nodes.size)
+  t.ok(table.bits >= 7, 'grew past 64 buckets of 64')
+  t.ok(closestMatchesSort(table, nodes), 'same order as sorting every node')
+  t.is(table.closest(randomBytes(32)).length, 20, 'k defaults to 20')
+
+  let i = 0
+  let removed = 0
+  for (const [key, node] of nodes) {
+    if (i++ % 2 === 0) continue
+    if (table.remove(node.id) && table.get(node.id) === null && !table.remove(node.id)) removed++
+    nodes.delete(key)
+  }
+
+  t.is(removed, i >> 1, 'remove finds each node once')
+  t.is(table.size, nodes.size)
+  t.ok(closestMatchesSort(table, nodes), 'still in order after removals')
+
+  const [node] = nodes.values()
+  const before = table.get(node.id)
+  table.seen(node.id, node.host, node.port, 10000)
+  const after = table.get(node.id)
+
+  t.alike([after.host, after.port, after.id], [node.host, node.port, node.id])
+  t.is(after.firstSeen, before.firstSeen, 'first seen is kept')
+  t.is(after.lastSeen, 10000, 'last seen is updated')
+  t.is(table.size, nodes.size, 'seen again does not add')
+})
+
+test('client table - at max size, a full bucket drops new nodes until one is removed', function (t) {
+  const table = new ClientTable({ maxSize: 2048 })
+  const nodes = []
+
+  for (let i = 0; i < 5000; i++) {
+    const node = randomNode()
+    table.seen(node.id, node.host, node.port, i)
+    nodes.push(node)
+  }
+
+  t.is(table.bits, 5, 'stopped growing at 32 buckets of 64')
+  t.is(table.size, 2048)
+  t.is(nodes.slice(0, 64).filter((n) => table.get(n.id) !== null).length, 64, 'kept the first')
+  t.is(nodes.slice(-64).filter((n) => table.get(n.id) !== null).length, 0, 'dropped the last')
+
+  const [first] = nodes
+  const dropped = nodes.findLast((n) => n.id[0] >>> 3 === first.id[0] >>> 3) // same bucket
+
+  table.remove(first.id)
+  table.seen(dropped.id, dropped.host, dropped.port, 5000)
+
+  t.is(table.get(dropped.id).firstSeen, 5000, 'added once a node was removed')
+  t.is(table.size, 2048)
+})
+
+test('client table - shrinks once every bucket is at most a third full', function (t) {
+  const table = new ClientTable()
+  const minBits = table.bits
+  const third = Math.floor(64 / 3)
+  const nodes = new Map()
+
+  for (let i = 0; i < 3000; i++) {
+    const node = randomNode()
+    table.seen(node.id, node.host, node.port, i)
+    nodes.set(addr(node), node)
+  }
+
+  t.ok(table.bits >= minBits + 2, 'grew')
+
+  let missed = 0 // removals that left a table it could have shrunk
+  let overfull = 0 // shrinks that left a bucket more than two thirds full
+
+  for (const [key, node] of nodes) {
+    if (nodes.size === 100) break
+
+    const bits = table.bits
+    table.remove(node.id)
+    nodes.delete(key)
+
+    const fullest = Math.max(...table.counts)
+    if (table.bits < bits && fullest > 2 * third) overfull++
+    if (table.bits > minBits && fullest <= third) missed++
+  }
+
+  t.is(table.bits, minBits, 'back to the smallest table')
+  t.is(missed, 0, 'shrank as soon as every bucket was a third full')
+  t.is(overfull, 0, 'merged buckets are at most two thirds full')
+  t.is(table.size, nodes.size)
+  t.ok(
+    [...nodes.values()].every((n) => table.get(n.id) !== null),
+    'every remaining node is found'
+  )
+  t.ok(closestMatchesSort(table, nodes), 'still in order')
+
+  for (let i = 0; i < 3000; i++) {
+    const node = randomNode()
+    table.seen(node.id, node.host, node.port, i)
+    nodes.set(addr(node), node)
+  }
+
+  t.ok(table.bits >= minBits + 2, 'grows again')
+  t.ok(closestMatchesSort(table, nodes), 'still in order after growing again')
+})
+
+test('client table - seeds queries with the closest nodes that answered', async function (t) {
+  const swarm = await makeSwarm(40, t)
+  const bootstrap = ['localhost:' + swarm[0].address().port]
+
+  t.is(swarm[0].clientTable, null, 'off by default')
+
+  const node = createDHT({ ephemeral: true, bootstrap, clientTable: true })
+  t.teardown(() => node.destroy())
+  await node.fullyBootstrapped()
+  await backgroundQueriesDone(node)
+
+  const persistent = new Set(
+    swarm.filter((n) => n.id !== null).map((n) => b4a.toString(n.id, 'hex'))
+  )
+  const known = node.clientTable.closest(b4a.alloc(32), Infinity)
+
+  t.ok(known.length >= node.table.k, 'learned the nodes that answered')
+  t.ok(
+    known.every((n) => persistent.has(b4a.toString(n.id, 'hex'))),
+    'only nodes with an id'
+  )
+
+  const target = randomBytes(32)
+  const seeds = node.clientTable.closest(target, node.table.k)
+
+  const visited = []
+  const request = node._request
+  node._request = function (to, ...args) {
+    visited.push(addr(to))
+    return request.call(this, to, ...args)
+  }
+
+  const q = node.findNode(target)
+  await q.finished()
+
+  t.alike(
+    visited.slice(0, node.concurrency),
+    seeds.slice(0, node.concurrency).map(addr),
+    'first round goes to the closest known nodes, closest first'
+  )
+  t.ok(
+    q.closestNodes.every((n) => node.clientTable.get(n.id) !== null),
+    'every node in the result is in the table'
+  )
+})
+
+test('client table - a timeout removes the node only if another node answered since', async function (t) {
+  const [a] = await makeSwarm(1, t)
+  const bootstrap = ['localhost:' + a.address().port]
+  const b = createDHT({ ephemeral: false, bootstrap })
+  const c = createDHT({ ephemeral: false, bootstrap })
+  t.teardown(() => b.destroy())
+  t.teardown(() => c.destroy())
+  await b.fullyBootstrapped()
+  await c.fullyBootstrapped()
+
+  const node = createDHT({ ephemeral: true, bootstrap, clientTable: true })
+  t.teardown(() => node.destroy())
+  await node.fullyBootstrapped()
+  await backgroundQueriesDone(node)
+  clearInterval(node._tickInterval) // no background requests from here on
+
+  const bAddr = { host: '127.0.0.1', port: b.address().port }
+  const cAddr = { host: '127.0.0.1', port: c.address().port }
+  await node.ping(bAddr)
+  await node.ping(cAddr)
+  t.ok(node.clientTable.get(b.id) && node.clientTable.get(c.id), 'both answered')
+
+  await b.destroy()
+  await c.destroy()
+
+  // sent right after a's reply, often in the same millisecond. That reply came first, so it doesn't count
+  const unanswered = node.ping(a.address()).then(() => node.ping(bAddr, { retry: false }))
+  await t.exception(unanswered)
+  t.ok(node.clientTable.get(b.id), 'kept when nothing answered after it was sent')
+
+  const dead = node.ping(cAddr, { retry: false })
+  await node.ping(a.address())
+  await t.exception(dead)
+  t.is(node.clientTable.get(c.id), null, 'removed when another node answered meanwhile')
+})
+
+test('client table - a query drops a seed after one missed timeout', async function (t) {
+  const swarm = await makeSwarm(30, t)
+  const bootstrap = ['localhost:' + swarm[0].address().port]
+  const gone = createDHT({ ephemeral: false, bootstrap })
+  t.teardown(() => gone.destroy())
+  await gone.fullyBootstrapped()
+
+  const node = createDHT({ ephemeral: true, bootstrap, clientTable: true })
+  t.teardown(() => node.destroy())
+  await node.fullyBootstrapped()
+  await backgroundQueriesDone(node)
+
+  await node.ping({ host: '127.0.0.1', port: gone.address().port })
+  t.ok(node.clientTable.get(gone.id), 'learned it')
+  await gone.destroy()
+
+  // it is the closest seed for its own id. With 100 retries its request would only
+  // time out after minutes, so the query ends first and cancels it
+  await node.findNode(gone.id, { retries: 100 }).finished()
+
+  t.is(node.clientTable.get(gone.id), null, 'removed before its request was cancelled')
+})
+
+test('client table - a node that answers without an id is removed', async function (t) {
+  const [a, b] = await makeSwarm(2, t)
+  const bootstrap = ['localhost:' + a.address().port]
+
+  const node = createDHT({ ephemeral: true, bootstrap, clientTable: true })
+  t.teardown(() => node.destroy())
+  await node.fullyBootstrapped()
+
+  const bAddr = { host: '127.0.0.1', port: b.address().port }
+  await node.ping(bAddr)
+  t.ok(node.clientTable.get(b.id), 'learned it')
+
+  b.io.ephemeral = true // replies leave out the id, as after turning ephemeral
+  await node.ping(bAddr)
+  t.is(node.clientTable.get(b.id), null, 'removed')
+
+  b.io.ephemeral = false
+  await node.ping(bAddr)
+  t.ok(node.clientTable.get(b.id), 'added back once it answers with its id again')
+})
+
+test('client table - does not add our own node', async function (t) {
+  const [a] = await makeSwarm(1, t)
+  const bootstrap = ['localhost:' + a.address().port]
+
+  const node = createDHT({ ephemeral: false, bootstrap, clientTable: true })
+  t.teardown(() => node.destroy())
+  await node.fullyBootstrapped()
+
+  // as when our own address is in the bootstrap list
+  const res = await node.ping(node.address())
+
+  t.alike(res.from.id, node.id, 'answered with our own id')
+  t.is(node.clientTable.get(node.id), null, 'not added')
+})
+
 test('hinted query falls back to bootstrap nodes when the table cannot fill k', async function (t) {
   const swarm = await makeSwarm(4, t)
   const node = swarm[swarm.length - 1]
@@ -2277,6 +2531,35 @@ async function backgroundQueriesDone(node) {
 
 function createDHT(opts) {
   return new DHT({ ...opts, host: '127.0.0.1' })
+}
+
+function randomBytes(n) {
+  const buf = b4a.alloc(n)
+  sodium.randombytes_buf(buf)
+  return buf
+}
+
+function randomNode() {
+  const [a, b, c, d, p1, p2] = randomBytes(6)
+  const host = a + '.' + b + '.' + c + '.' + d
+  const port = (p1 << 8) | p2 || 1
+  return { id: peer.id(host, port), host, port }
+}
+
+function addr(node) {
+  return node.host + ':' + node.port
+}
+
+// whether table.closest(target, 20) matches sorting every node by distance, for 50 random targets
+function closestMatchesSort(table, nodes) {
+  const all = [...nodes.values()]
+  for (let i = 0; i < 50; i++) {
+    const target = randomBytes(32)
+    const got = table.closest(target, 20).map(addr).join()
+    const want = closestNodes(target, all, 20).map(addr).join()
+    if (got !== want) return false
+  }
+  return true
 }
 
 function createBootstrapper(port, opts) {

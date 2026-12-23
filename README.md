@@ -134,7 +134,12 @@ Options include:
   cache: {
     async getClosestPeers (target) {}, // return [{ host, port }, ...] or null
     async setClosestPeers (target, peers) {}
-  }
+  },
+  // Keep every node that answers our requests in a flat table (up to 16384) and start our own queries
+  // from the ones closest to the target, instead of walking there from the routing table.
+  // A node is removed when it answers without an id, or misses a timeout while other nodes are answering.
+  // It is added back when it answers with its id again. A full table keeps the nodes it has over new ones.
+  clientTable: false
 }
 ```
 
@@ -411,6 +416,14 @@ Get the routing table peers out as an array of `{ host, port }`. Use `options.li
 #### `node.addNode({ host, port })`
 
 Manually add a node to the routing table.
+
+#### `node.clientTable`
+
+The table of nodes that answered, or `null` unless `clientTable: true` was passed.
+`node.clientTable.closest(target, k = 20)` returns up to `k` of them ordered by distance to `target`, as
+`{ id, host, port, firstSeen, lastSeen }`. Times are in seconds: `firstSeen` is when the node was
+added and `lastSeen` when it last answered. We only hear from a node when we send it a request, so it
+may have restarted in between.
 
 #### `await node.suspend()`
 
