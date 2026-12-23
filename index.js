@@ -826,6 +826,11 @@ class DHT extends EventEmitter {
 
     if (!this.bootstrapped || this.suspended) return
 
+    // asked to be persistent, so check a new address right away
+    if (this._forcePersistent && this._nat.host !== null && this._nat.host !== this._lastHost) {
+      this._stableTicks = 0
+    }
+
     if ((this.adaptive || this._forcePersistent) && this.ephemeral && --this._stableTicks <= 0) {
       if (this.adaptive && this._lastHost === this._nat.host) {
         // do not recheck the same network, unless we were asked to be persistent

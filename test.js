@@ -1114,7 +1114,6 @@ test('ephemeral: false node turns persistent when it learns its address after bo
   await b.fullyBootstrapped()
   t.is(a.host, '127.0.0.1', 'learned its address from b')
 
-  a._stableTicks = 1
   a._ontick()
   await backgroundQueriesDone(a)
 
@@ -1622,7 +1621,7 @@ test('bootstrap with unreachable suggested-IP and fallback to DNS (reachable)', 
   const port = await freePort()
   const bootstrapSyntax = [ip + '@' + domain + ':' + port]
 
-  const bootstrap = createDHT({ port, ephemeral: false, firewalled: false })
+  const bootstrap = createBootstrapper(port)
   await bootstrap.fullyBootstrapped()
 
   const a = createDHT({ bootstrap: bootstrapSyntax, ephemeral: false })
@@ -1632,8 +1631,20 @@ test('bootstrap with unreachable suggested-IP and fallback to DNS (reachable)', 
   await b.fullyBootstrapped()
 
   const host = '127.0.0.1'
-  t.alike(a.toArray(), [{ host, port: b.address().port }])
-  t.alike(b.toArray(), [{ host, port: a.address().port }])
+  t.alike(
+    a.toArray().sort(cmpNodes),
+    [
+      { host, port },
+      { host, port: b.address().port }
+    ].sort(cmpNodes)
+  )
+  t.alike(
+    b.toArray().sort(cmpNodes),
+    [
+      { host, port },
+      { host, port: a.address().port }
+    ].sort(cmpNodes)
+  )
   t.alike(
     bootstrap.toArray().sort(cmpNodes),
     [
