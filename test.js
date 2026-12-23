@@ -800,6 +800,65 @@ test('tids are not sequential', async function (t) {
   t.ok(sequential < 5, `${sequential} of ${tids.length - 1} tids followed the previous one`)
 })
 
+test('a reply does not settle a request that was not sent yet', async function (t) {
+  const [, a, b] = await makeSwarm(3, t)
+  const ECHO = 443
+  const received = []
+
+  b.on('request', function (req) {
+    if (req.command !== ECHO) return
+    received.push(b4a.toString(req.value))
+    req.reply(req.value)
+  })
+
+  const to = { host: '127.0.0.1', port: b.address().port }
+
+  // y waits behind a full congestion window while x is sent, with the same tid
+  const randomTid = a.io._randomTid
+  const isFull = a.io.congestion.isFull
+  a.io._randomTid = () => 4242
+  a.io.congestion.isFull = () => true
+  const y = a.request({ command: ECHO, value: b4a.from('y') }, to)
+  a.io.congestion.isFull = isFull
+  const x = a.request({ command: ECHO, value: b4a.from('x') }, to)
+  a.io._randomTid = randomTid
+
+  const [ry, rx] = await Promise.all([y, x])
+  t.is(b4a.toString(ry.value), 'y')
+  t.is(b4a.toString(rx.value), 'x')
+
+  // the queue drains again: nothing more goes out
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  t.alike(received.sort(), ['x', 'y'])
+})
+
+test('a request settled while its retry waits to be sent is not sent again', async function (t) {
+  const [, a, b] = await makeSwarm(3, t)
+  const SLOW = 444
+  let received = 0
+
+  b.on('request', function (req) {
+    if (req.command !== SLOW) return
+    received++
+    // after the retry is due, at 1 s
+    setTimeout(() => req.reply(req.value), 1500)
+  })
+
+  const to = { host: '127.0.0.1', port: b.address().port }
+  const slow = a.request({ command: SLOW, value: b4a.from('slow') }, to)
+
+  // the retry finds the congestion window full and waits in the queue
+  const isFull = a.io.congestion.isFull
+  a.io.congestion.isFull = () => true
+  const res = await slow
+  a.io.congestion.isFull = isFull
+  t.is(b4a.toString(res.value), 'slow')
+
+  // the queue drains: the settled request doesn't go out again
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  t.is(received, 1)
+})
+
 test('relay - reply sent straight from the relay target is ignored', async function (t) {
   const [, a, b, c] = await makeSwarm(4, t)
 
