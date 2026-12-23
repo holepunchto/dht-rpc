@@ -859,6 +859,105 @@ test('a request settled while its retry waits to be sent is not sent again', asy
   t.is(received, 1)
 })
 
+test('queued requests are sent as replies make room, oldest first', async function (t) {
+  const [, a, b] = await makeSwarm(3, t)
+  const ECHO = 445
+  const received = []
+  let waiting = 0
+  let maxWaiting = 0
+
+  b.on('request', function (req) {
+    if (req.command !== ECHO) return
+    received.push(b4a.toString(req.value))
+    maxWaiting = Math.max(maxWaiting, ++waiting)
+    setTimeout(() => {
+      waiting--
+      req.reply(req.value)
+    }, 20)
+  })
+
+  const to = { host: '127.0.0.1', port: b.address().port }
+  const request = (i) => a.request({ command: ECHO, value: b4a.from('' + i) }, to)
+  stopDraining(a, 2)
+
+  const p = []
+  for (let i = 0; i < 6; i++) p.push(request(i))
+  // made when the first reply is in, after the queued ones
+  const late = p[0].then(() => request(6))
+
+  await Promise.all([...p, late])
+  t.alike(received, ['0', '1', '2', '3', '4', '5', '6'])
+  t.is(maxWaiting, 2, 'never more than the window')
+})
+
+test('queued requests wait while no reply makes room, until a timeout does', async function (t) {
+  const [, a, b] = await makeSwarm(3, t)
+  const NOPE = 446
+  const received = []
+
+  b.on('request', function (req) {
+    if (req.command === NOPE) received.push(b4a.toString(req.value)) // and never reply
+  })
+
+  const to = { host: '127.0.0.1', port: b.address().port }
+  stopDraining(a, 2)
+
+  const p = []
+  for (let i = 0; i < 4; i++) {
+    p.push(a.request({ command: NOPE, value: b4a.from('' + i) }, to, { retry: false }))
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  t.alike(received, ['0', '1'])
+
+  await Promise.allSettled(p)
+  t.alike(received, ['0', '1', '2', '3'])
+})
+
+test('request session, destroy makes room for the requests of others only', async function (t) {
+  const [, a, b] = await makeSwarm(3, t)
+  const NOPE = 447
+  const received = []
+
+  b.on('request', function (req) {
+    if (req.command !== NOPE) return
+    received.push(b4a.toString(req.value))
+    if (b4a.toString(req.value) === 'other') req.reply(null)
+  })
+
+  const to = { host: '127.0.0.1', port: b.address().port }
+  stopDraining(a, 2)
+
+  const s = a.session()
+  const p = []
+  for (let i = 0; i < 4; i++) p.push(s.request({ command: NOPE, value: b4a.from('' + i) }, to))
+  const other = a.request({ command: NOPE, value: b4a.from('other') }, to)
+
+  s.destroy()
+  await Promise.allSettled(p)
+  await other
+  t.alike(received, ['0', '1', 'other'])
+})
+
+test('destroying a request that was not sent yet does not make room', async function (t) {
+  const [, a, b] = await makeSwarm(3, t)
+  const NOPE = 448
+  const to = { host: '127.0.0.1', port: b.address().port }
+  stopDraining(a, 2)
+
+  const s = a.session()
+  const p = []
+  for (let i = 0; i < 3; i++) p.push(s.request({ command: NOPE }, to))
+  t.is(a.io.congestion._total, 2)
+
+  s.inflight[2].destroy()
+  t.is(a.io.congestion._total, 2, 'the two that were sent')
+
+  s.destroy()
+  await Promise.allSettled(p)
+  t.is(a.io.congestion._total, 0)
+})
+
 test('relay - reply sent straight from the relay target is ignored', async function (t) {
   const [, a, b, c] = await makeSwarm(4, t)
 
@@ -2281,4 +2380,12 @@ function createDHT(opts) {
 
 function createBootstrapper(port, opts) {
   return DHT.bootstrapper(port, '127.0.0.1', { ...opts, host: '127.0.0.1' })
+}
+
+// Leaves `node` an empty congestion window of `maxWindow` requests, and no timer that drains its
+// queue: queued requests go out only when room is made
+function stopDraining(node, maxWindow) {
+  clearInterval(node.io._drainInterval)
+  node.io.congestion.clear()
+  node.io.congestion._maxWindow = maxWindow
 }
